@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -532,6 +533,77 @@ class _AssetThumbState extends State<AssetThumb> {
 
 // ---------------------------------------------------------------- player
 
+class SeekBar extends StatelessWidget {
+  final double fraction;
+  final bool dragging;
+  final ValueChanged<double> onStart;
+  final ValueChanged<double> onUpdate;
+  final VoidCallback onEnd;
+
+  const SeekBar({
+    super.key,
+    required this.fraction,
+    required this.dragging,
+    required this.onStart,
+    required this.onUpdate,
+    required this.onEnd,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (context, cons) {
+      final w = cons.maxWidth;
+      double fx(double dx) => (dx / w).clamp(0.0, 1.0).toDouble();
+      final r = dragging ? 10.0 : 7.0;
+      final x = w * fraction;
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onHorizontalDragStart: (d) => onStart(fx(d.localPosition.dx)),
+        onHorizontalDragUpdate: (d) => onUpdate(fx(d.localPosition.dx)),
+        onHorizontalDragEnd: (_) => onEnd(),
+        onTapUp: (d) {
+          onStart(fx(d.localPosition.dx));
+          onEnd();
+        },
+        child: SizedBox(
+          height: 36,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 16.5,
+                height: 3,
+                child: Container(color: Colors.white30),
+              ),
+              Positioned(
+                left: 0,
+                top: 16.5,
+                height: 3,
+                width: x,
+                child: Container(color: Colors.red),
+              ),
+              Positioned(
+                left: x - r,
+                top: 18 - r,
+                child: Container(
+                  width: r * 2,
+                  height: r * 2,
+                  decoration: const BoxDecoration(
+                    color: Colors.red,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    });
+  }
+}
+
 class PlayerPage extends StatefulWidget {
   final HiddenVideo video;
   const PlayerPage({super.key, required this.video});
@@ -541,149 +613,82 @@ class PlayerPage extends StatefulWidget {
 }
 
 class _PlayerPageState extends State<PlayerPage> {
-  late final VideoPlayerController c;
+  late HiddenVideo current;
+  VideoPlayerController? c; // main player
+  VideoPlayerController? p; // silent player used only for the preview frame
+  int loadId = 0;
   bool ready = false;
+  bool previewReady = false;
   bool showControls = true;
   bool landscape = false;
+  bool dragging = false;
+  bool ended = false;
+  bool previewBusy = false;
+  double scrubFraction = 0;
+  double lastPreviewF = -1;
 
   @override
   void initState() {
     super.initState();
-    c = VideoPlayerController.file(File(Store.path(widget.video.file)));
-    c.addListener(() {
-      if (mounted) setState(() {});
-    });
-    c.initialize().then((_) {
-      if (!mounted) return;
-      setState(() => ready = true);
-      c.play();
-    });
+    current = widget.video;
+    load(current);
   }
 
   @override
   void dispose() {
-    c.dispose();
+    c?.dispose();
+    p?.dispose();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
   }
 
-  void toggleLandscape() {
-    landscape = !landscape;
-    SystemChrome.setPreferredOrientations(landscape
-        ? [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]
-        : [DeviceOrientation.portraitUp]);
-    SystemChrome.setEnabledSystemUIMode(
-        landscape ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge);
-    setState(() {});
-  }
+  Future<void> load(HiddenVideo v) async {
+    final id = ++loadId;
+    final oldC = c;
+    final oldP = p;
+    setState(() {
+      current = v;
+      ready = false;
+      previewReady = false;
+      dragging = false;
+      ended = false;
+      lastPreviewF = -1;
+      c = null;
+      p = null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      oldC?.dispose();
+      oldP?.dispose();
+    });
 
-  void seekBy(int seconds) {
-    c.seekTo(c.value.position + Duration(seconds: seconds));
-  }
+    final path = Store.path(v.file);
+    final nc = VideoPlayerController.file(File(path));
+    try {
+      await nc.initialize();
+    } catch (_) {
+      nc.dispose();
+      return;
+    }
+    if (!mounted || id != loadId) {
+      nc.dispose();
+      return;
+    }
+    nc.addListener(onTick);
+    setState(() {
+      c = nc;
+      ready = true;
+    });
+    nc.play();
 
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: SafeArea(
-        child: Center(
-          child: !ready
-              ? const CircularProgressIndicator()
-              : GestureDetector(
-                  onTap: () => setState(() => showControls = !showControls),
-                  child: AspectRatio(
-                    aspectRatio: c.value.aspectRatio,
-                    child: Stack(
-                      children: [
-                        VideoPlayer(c),
-                        if (showControls)
-                          Container(
-                            color: Colors.black38,
-                            child: Column(
-                              mainAxisAlignment:
-                                  MainAxisAlignment.spaceBetween,
-                              children: [
-                                Row(
-                                  children: [
-                                    IconButton(
-                                      icon: const Icon(Icons.arrow_back),
-                                      onPressed: () => Navigator.pop(context),
-                                    ),
-                                    Expanded(
-                                      child: Text(
-                                        widget.video.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    IconButton(
-                                      icon: Icon(landscape
-                                          ? Icons.fullscreen_exit
-                                          : Icons.fullscreen),
-                                      onPressed: toggleLandscape,
-                                    ),
-                                  ],
-                                ),
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    IconButton(
-                                      iconSize: 36,
-                                      icon: const Icon(Icons.replay_10),
-                                      onPressed: () => seekBy(-10),
-                                    ),
-                                    IconButton(
-                                      iconSize: 56,
-                                      icon: Icon(c.value.isPlaying
-                                          ? Icons.pause_circle_filled
-                                          : Icons.play_circle_filled),
-                                      onPressed: () => c.value.isPlaying
-                                          ? c.pause()
-                                          : c.play(),
-                                    ),
-                                    IconButton(
-                                      iconSize: 36,
-                                      icon: const Icon(Icons.forward_10),
-                                      onPressed: () => seekBy(10),
-                                    ),
-                                  ],
-                                ),
-                                Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                      12, 0, 12, 8),
-                                  child: Column(
-                                    children: [
-                                      VideoProgressIndicator(
-                                        c,
-                                        allowScrubbing: true,
-                                        colors: const VideoProgressColors(
-                                          playedColor: Colors.red,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 4),
-                                      Row(
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.spaceBetween,
-                                        children: [
-                                          Text(fmt(
-                                              c.value.position.inSeconds)),
-                                          Text(fmt(
-                                              c.value.duration.inSeconds)),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-        ),
-      ),
-    );
-  }
-}
+    final np = VideoPlayerController.file(File(path));
+    try {
+      await np.initialize();
+      await np.setVolume(0);
+    } catch (_) {
+      np.dispose();
+      return;
+    }
+    if (!mounted || id != loadId) {
+      np.dispose();
+     
