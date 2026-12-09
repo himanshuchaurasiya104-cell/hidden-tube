@@ -1,6 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -10,7 +10,11 @@ import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:video_player/video_player.dart';
 
-void main() => runApp(const HiddenTubeApp());
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Store.init();
+  runApp(const HiddenTubeApp());
+}
 
 class HiddenTubeApp extends StatelessWidget {
   const HiddenTubeApp({super.key});
@@ -19,18 +23,22 @@ class HiddenTubeApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Hidden Tube',
-      builder: (context, child) =>
-          LockGate(child: child ?? const SizedBox.shrink()),
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark(useMaterial3: true).copyWith(
         scaffoldBackgroundColor: const Color(0xFF0F0F0F),
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: Colors.redAccent,
+          brightness: Brightness.dark,
+        ),
       ),
+      builder: (context, child) =>
+          LockGate(child: child ?? const SizedBox.shrink()),
       home: const FeedPage(),
     );
   }
 }
 
-// ---------------------------------------------------------------- data
+// ---------------------------------------------------------------- data & store
 
 class HiddenVideo {
   final String title;
@@ -59,22 +67,40 @@ class HiddenVideo {
 class Store {
   static late Directory dir;
   static List<HiddenVideo> videos = [];
+  static String? savedPin;
 
   static String path(String name) => p.join(dir.path, name);
 
   static Future<void> init() async {
     final base = await getApplicationDocumentsDirectory();
-    dir = Directory(p.join(base.path, 'hidden'));
+    dir = Directory(p.join(base.path, 'hidden_vault'));
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
+
+    // Load Videos
     final f = File(path('index.json'));
     if (await f.exists()) {
-      final list = jsonDecode(await f.readAsString()) as List;
-      videos = list
-          .map((e) => HiddenVideo.fromJson(e as Map<String, dynamic>))
-          .toList();
+      try {
+        final list = jsonDecode(await f.readAsString()) as List;
+        videos = list
+            .map((e) => HiddenVideo.fromJson(e as Map<String, dynamic>))
+            .toList();
+      } catch (_) {
+        videos = [];
+      }
     }
+
+    // Load PIN
+    final pinFile = File(path('pin.txt'));
+    if (await pinFile.exists()) {
+      savedPin = (await pinFile.readAsString()).trim();
+    }
+  }
+
+  static Future<void> setPin(String pin) async {
+    savedPin = pin;
+    await File(path('pin.txt')).writeAsString(pin);
   }
 
   static Future<void> save() async {
@@ -107,6 +133,186 @@ String fmt(int totalSeconds) {
   return h > 0 ? '$h:$mm:$ss' : '$m:$ss';
 }
 
+// ---------------------------------------------------------------- lock gate
+
+class LockGate extends StatefulWidget {
+  final Widget child;
+  const LockGate({super.key, required this.child});
+
+  @override
+  State<LockGate> createState() => _LockGateState();
+}
+
+class _LockGateState extends State<LockGate> with WidgetsBindingObserver {
+  bool unlocked = false;
+  String entered = '';
+  String? confirmPin;
+  String message = '';
+
+  bool get isSettingUp => Store.savedPin == null || Store.savedPin!.isEmpty;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    message = isSettingUp ? 'नया 4-अंकों का PIN बनाएँ' : 'अपना PIN डालें';
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // ऐप बैकग्राउंड में जाने पर दोबारा लॉक हो जाएगा
+    if (state == AppLifecycleState.paused && !isSettingUp) {
+      setState(() {
+        unlocked = false;
+        entered = '';
+        message = 'अपना PIN डालें';
+      });
+    }
+  }
+
+  void onDigit(String d) {
+    if (entered.length >= 4) return;
+    setState(() => entered += d);
+
+    if (entered.length == 4) {
+      Future.delayed(const Duration(milliseconds: 150), _verify);
+    }
+  }
+
+  void onDelete() {
+    if (entered.isNotEmpty) {
+      setState(() => entered = entered.substring(0, entered.length - 1));
+    }
+  }
+
+  Future<void> _verify() async {
+    if (isSettingUp) {
+      if (confirmPin == null) {
+        setState(() {
+          confirmPin = entered;
+          entered = '';
+          message = 'PIN की पुष्टि के लिए दोबारा डालें';
+        });
+      } else if (confirmPin == entered) {
+        await Store.setPin(entered);
+        setState(() {
+          unlocked = true;
+          entered = '';
+          confirmPin = null;
+        });
+      } else {
+        setState(() {
+          confirmPin = null;
+          entered = '';
+          message = 'PIN मेल नहीं खाया, फिर से नया PIN बनाएँ';
+        });
+      }
+    } else {
+      if (entered == Store.savedPin) {
+        setState(() {
+          unlocked = true;
+          entered = '';
+        });
+      } else {
+        HapticFeedback.heavyImpact();
+        setState(() {
+          entered = '';
+          message = 'गलत PIN! फिर से कोशिश करें';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (unlocked) return widget.child;
+
+    return Scaffold(
+      backgroundColor: const Color(0xFF0F0F0F),
+      body: SafeArea(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.lock_outline, size: 54, color: Colors.redAccent),
+            const SizedBox(height: 16),
+            Text(
+              message,
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w500),
+            ),
+            const SizedBox(height: 24),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: List.generate(4, (i) {
+                final filled = i < entered.length;
+                return Container(
+                  margin: const EdgeInsets.symmetric(horizontal: 10),
+                  width: 16,
+                  height: 16,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: filled ? Colors.redAccent : Colors.white24,
+                  ),
+                );
+              }),
+            ),
+            const SizedBox(height: 40),
+            _buildKeypad(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildKeypad() {
+    final keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', 'del'];
+    return SizedBox(
+      width: 280,
+      child: GridView.builder(
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 3,
+          mainAxisSpacing: 16,
+          crossAxisSpacing: 16,
+        ),
+        itemCount: keys.length,
+        itemBuilder: (context, i) {
+          final k = keys[i];
+          if (k.isEmpty) return const SizedBox.shrink();
+          if (k == 'del') {
+            return IconButton(
+              onPressed: onDelete,
+              icon: const Icon(Icons.backspace_outlined, size: 26),
+            );
+          }
+          return InkWell(
+            onTap: () => onDigit(k),
+            borderRadius: BorderRadius.circular(40),
+            child: Container(
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.white.withOpacity(0.08),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                k,
+                style:
+                    const TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
 // ---------------------------------------------------------------- feed
 
 class FeedPage extends StatefulWidget {
@@ -117,19 +323,9 @@ class FeedPage extends StatefulWidget {
 }
 
 class _FeedPageState extends State<FeedPage> {
-  bool ready = false;
-
-  @override
-  void initState() {
-    super.initState();
-    Store.init().then((_) {
-      if (mounted) setState(() => ready = true);
-    });
-  }
-
   void snack(String msg) {
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(msg)));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   Future<void> openPicker() async {
@@ -142,7 +338,11 @@ class _FeedPageState extends State<FeedPage> {
 
   Future<void> unhide(HiddenVideo v) async {
     try {
-      await PhotoManager.requestPermissionExtend();
+      final ps = await PhotoManager.requestPermissionExtend();
+      if (!ps.hasAccess) {
+        snack('गैलरी परमिशन नहीं मिली');
+        return;
+      }
       await PhotoManager.editor.saveVideo(
         File(Store.path(v.file)),
         title: v.title,
@@ -154,7 +354,33 @@ class _FeedPageState extends State<FeedPage> {
         snack('वीडियो गैलरी में वापस आ गया');
       }
     } catch (e) {
-      if (mounted) snack('अनहाइड नहीं हो पाया: $e');
+      snack('अनहाइड नहीं हो पाया: $e');
+    }
+  }
+
+  Future<void> deletePermanently(HiddenVideo v) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('हमेशा के लिए हटाएँ?'),
+        content: const Text(
+            'यह वीडियो ऐप से हमेशा के लिए डिलीट हो जाएगा और गैलरी में वापस नहीं जाएगा।'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('रद्द करें')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('डिलीट करें')),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await Store.remove(v);
+      if (mounted) {
+        setState(() {});
+        snack('वीडियो डिलीट कर दिया गया');
+      }
     }
   }
 
@@ -162,44 +388,51 @@ class _FeedPageState extends State<FeedPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Hidden Tube'),
+        title: const Row(
+          children: [
+            Icon(Icons.play_circle_fill, color: Colors.redAccent),
+            SizedBox(width: 8),
+            Text('Hidden Tube', style: TextStyle(fontWeight: FontWeight.bold)),
+          ],
+        ),
         backgroundColor: const Color(0xFF0F0F0F),
       ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: openPicker,
+        backgroundColor: Colors.redAccent,
+        foregroundColor: Colors.white,
         icon: const Icon(Icons.visibility_off),
         label: const Text('वीडियो हाइड करें'),
       ),
-      body: !ready
-          ? const Center(child: CircularProgressIndicator())
-          : Store.videos.isEmpty
-              ? const Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(24),
-                    child: Text(
-                      'अभी कोई वीडियो हाइड नहीं है।\nनीचे "वीडियो हाइड करें" दबाएँ।',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(fontSize: 16),
+      body: Store.videos.isEmpty
+          ? const Center(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  'अभी कोई वीडियो हाइड नहीं है।\nनीचे "वीडियो हाइड करें" बटन दबाएँ।',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 16, color: Colors.white70),
+                ),
+              ),
+            )
+          : ListView.builder(
+              padding: const EdgeInsets.only(bottom: 90),
+              itemCount: Store.videos.length,
+              itemBuilder: (context, i) {
+                final v = Store.videos[i];
+                return VideoCard(
+                  video: v,
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => PlayerPage(video: v),
                     ),
                   ),
-                )
-              : ListView.builder(
-                  padding: const EdgeInsets.only(bottom: 90),
-                  itemCount: Store.videos.length,
-                  itemBuilder: (context, i) {
-                    final v = Store.videos[i];
-                    return VideoCard(
-                      video: v,
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => PlayerPage(video: v),
-                        ),
-                      ),
-                      onUnhide: () => unhide(v),
-                    );
-                  },
-                ),
+                  onUnhide: () => unhide(v),
+                  onDelete: () => deletePermanently(v),
+                );
+              },
+            ),
     );
   }
 }
@@ -208,18 +441,20 @@ class VideoCard extends StatelessWidget {
   final HiddenVideo video;
   final VoidCallback onTap;
   final VoidCallback onUnhide;
+  final VoidCallback onDelete;
 
   const VideoCard({
     super.key,
     required this.video,
     required this.onTap,
     required this.onUnhide,
+    required this.onDelete,
   });
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.only(bottom: 18),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -250,7 +485,8 @@ class VideoCard extends StatelessWidget {
                       ),
                       child: Text(
                         fmt(video.seconds),
-                        style: const TextStyle(fontSize: 12),
+                        style: const TextStyle(
+                            fontSize: 12, fontWeight: FontWeight.w600),
                       ),
                     ),
                   ),
@@ -259,22 +495,33 @@ class VideoCard extends StatelessWidget {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.only(left: 12, top: 8),
+            padding: const EdgeInsets.only(left: 12, top: 8, right: 4),
             child: Row(
               children: [
                 Expanded(
-                  child: Text(
-                    video.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 15, fontWeight: FontWeight.w500),
+                  child: GestureDetector(
+                    onTap: onTap,
+                    child: Text(
+                      video.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 15, fontWeight: FontWeight.w500),
+                    ),
                   ),
                 ),
                 PopupMenuButton<String>(
-                  onSelected: (_) => onUnhide(),
+                  onSelected: (val) {
+                    if (val == 'unhide') onUnhide();
+                    if (val == 'delete') onDelete();
+                  },
                   itemBuilder: (_) => const [
-                    PopupMenuItem(value: 'unhide', child: Text('गैलरी में वापस लाएँ')),
+                    PopupMenuItem(
+                        value: 'unhide', child: Text('गैलरी में वापस लाएँ')),
+                    PopupMenuItem(
+                        value: 'delete',
+                        child: Text('हमेशा के लिए डिलीट करें',
+                            style: TextStyle(color: Colors.redAccent))),
                   ],
                 ),
               ],
@@ -297,7 +544,7 @@ class PickerPage extends StatefulWidget {
 
 class _PickerPageState extends State<PickerPage> {
   List<AssetEntity> assets = [];
-  final Set<AssetEntity> selected = {};
+  final Set<String> selectedIds = {}; // Object की जगह सुरक्षित String IDs
   bool loading = true;
   bool denied = false;
   bool busy = false;
@@ -311,10 +558,12 @@ class _PickerPageState extends State<PickerPage> {
   Future<void> load() async {
     final ps = await PhotoManager.requestPermissionExtend();
     if (!ps.hasAccess) {
-      if (mounted) setState(() {
-        denied = true;
-        loading = false;
-      });
+      if (mounted) {
+        setState(() {
+          denied = true;
+          loading = false;
+        });
+      }
       return;
     }
     final paths = await PhotoManager.getAssetPathList(
@@ -337,9 +586,11 @@ class _PickerPageState extends State<PickerPage> {
 
   Future<void> hide() async {
     setState(() => busy = true);
+    final selectedAssets =
+        assets.where((a) => selectedIds.contains(a.id)).toList();
     final added = <MapEntry<String, HiddenVideo>>[];
 
-    for (final a in selected) {
+    for (final a in selectedAssets) {
       final src = await a.originFile;
       if (src == null) continue;
       final ext = p.extension(src.path);
@@ -356,7 +607,9 @@ class _PickerPageState extends State<PickerPage> {
       added.add(MapEntry(
         a.id,
         HiddenVideo(
-          title: a.title ?? p.basename(src.path),
+          title: (a.title != null && a.title!.isNotEmpty)
+              ? a.title!
+              : p.basenameWithoutExtension(src.path),
           file: name,
           thumb: thumbName,
           seconds: a.videoDuration.inSeconds,
@@ -378,6 +631,7 @@ class _PickerPageState extends State<PickerPage> {
         Store.videos.insert(0, e.value);
         hiddenCount++;
       } else {
+        // अगर यूजर ने गैलरी से डिलीट करने की परमिशन नहीं दी, तो डुप्लीकेट कॉपी हटा दें
         await Store.discardFiles(e.value);
       }
     }
@@ -387,7 +641,7 @@ class _PickerPageState extends State<PickerPage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       content: Text(hiddenCount == added.length
           ? '$hiddenCount वीडियो हाइड हो गए'
-          : 'सिर्फ़ $hiddenCount वीडियो हाइड हुए (गैलरी से हटाने की इजाज़त नहीं मिली)'),
+          : 'सिर्फ़ $hiddenCount वीडियो हाइड हुए (गैलरी से हटाने की अनुमति नहीं मिली)'),
     ));
     Navigator.pop(context);
   }
@@ -396,25 +650,28 @@ class _PickerPageState extends State<PickerPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(selected.isEmpty
+        title: Text(selectedIds.isEmpty
             ? 'वीडियो चुनें'
-            : '${selected.length} चुने गए'),
+            : '${selectedIds.length} चुने गए'),
         backgroundColor: const Color(0xFF0F0F0F),
         actions: [
           if (assets.isNotEmpty)
             TextButton(
-              onPressed: () => setState(() {
-                if (selected.length == assets.length) {
-                  selected.clear();
-                } else {
-                  selected.addAll(assets);
-                }
-              }),
-              child: const Text('सब चुनें'),
+              onPressed: busy
+                  ? null
+                  : () => setState(() {
+                        if (selectedIds.length == assets.length) {
+                          selectedIds.clear();
+                        } else {
+                          selectedIds.addAll(assets.map((e) => e.id));
+                        }
+                      }),
+              child: Text(
+                  selectedIds.length == assets.length ? 'सब हटाएँ' : 'सब चुनें'),
             ),
         ],
       ),
-      bottomNavigationBar: selected.isEmpty
+      bottomNavigationBar: selectedIds.isEmpty
           ? null
           : SafeArea(
               child: Padding(
@@ -430,256 +687,4 @@ class _PickerPageState extends State<PickerPage> {
                       : const Icon(Icons.visibility_off),
                   label: Text(busy
                       ? 'हाइड हो रहे हैं...'
-                      : '${selected.length} वीडियो हाइड करें'),
-                ),
-              ),
-            ),
-      body: loading
-          ? const Center(child: CircularProgressIndicator())
-          : denied
-              ? Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Text('वीडियो देखने की इजाज़त चाहिए'),
-                      const SizedBox(height: 12),
-                      FilledButton(
-                        onPressed: PhotoManager.openSetting,
-                        child: const Text('सेटिंग खोलें'),
-                      ),
-                    ],
-                  ),
-                )
-              : assets.isEmpty
-                  ? const Center(child: Text('गैलरी में कोई वीडियो नहीं मिला'))
-                  : GridView.builder(
-                      padding: const EdgeInsets.all(2),
-                      gridDelegate:
-                          const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 3,
-                        mainAxisSpacing: 2,
-                        crossAxisSpacing: 2,
-                      ),
-                      itemCount: assets.length,
-                      itemBuilder: (context, i) {
-                        final a = assets[i];
-                        final on = selected.contains(a);
-                        return GestureDetector(
-                          onTap: busy
-                              ? null
-                              : () => setState(() {
-                                    on ? selected.remove(a) : selected.add(a);
-                                  }),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              AssetThumb(asset: a),
-                              if (on)
-                                Container(
-                                  color: Colors.blue.withOpacity(0.45),
-                                  child: const Icon(Icons.check_circle,
-                                      size: 36, color: Colors.white),
-                                ),
-                              Positioned(
-                                right: 4,
-                                bottom: 4,
-                                child: Text(
-                                  fmt(a.videoDuration.inSeconds),
-                                  style: const TextStyle(
-                                    fontSize: 11,
-                                    shadows: [
-                                      Shadow(blurRadius: 4, color: Colors.black)
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
-    );
-  }
-}
-
-class AssetThumb extends StatefulWidget {
-  final AssetEntity asset;
-  const AssetThumb({super.key, required this.asset});
-
-  @override
-  State<AssetThumb> createState() => _AssetThumbState();
-}
-
-class _AssetThumbState extends State<AssetThumb> {
-  late final Future<Uint8List?> future;
-
-  @override
-  void initState() {
-    super.initState();
-    future = widget.asset.thumbnailDataWithSize(const ThumbnailSize(300, 300));
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<Uint8List?>(
-      future: future,
-      builder: (context, snap) {
-        if (snap.data == null) {
-          return Container(color: Colors.grey.shade900);
-        }
-        return Image.memory(snap.data!, fit: BoxFit.cover);
-      },
-    );
-  }
-}
-
-// ---------------------------------------------------------------- player
-
-class SeekBar extends StatelessWidget {
-  final double fraction;
-  final bool dragging;
-  final ValueChanged<double> onStart;
-  final ValueChanged<double> onUpdate;
-  final VoidCallback onEnd;
-
-  const SeekBar({
-    super.key,
-    required this.fraction,
-    required this.dragging,
-    required this.onStart,
-    required this.onUpdate,
-    required this.onEnd,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(builder: (context, cons) {
-      final w = cons.maxWidth;
-      double fx(double dx) => (dx / w).clamp(0.0, 1.0).toDouble();
-      final r = dragging ? 10.0 : 7.0;
-      final x = w * fraction;
-      return GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onHorizontalDragStart: (d) => onStart(fx(d.localPosition.dx)),
-        onHorizontalDragUpdate: (d) => onUpdate(fx(d.localPosition.dx)),
-        onHorizontalDragEnd: (_) => onEnd(),
-        onTapUp: (d) {
-          onStart(fx(d.localPosition.dx));
-          onEnd();
-        },
-        child: SizedBox(
-          height: 36,
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              Positioned(
-                left: 0,
-                right: 0,
-                top: 16.5,
-                height: 3,
-                child: Container(color: Colors.white30),
-              ),
-              Positioned(
-                left: 0,
-                top: 16.5,
-                height: 3,
-                width: x,
-                child: Container(color: Colors.red),
-              ),
-              Positioned(
-                left: x - r,
-                top: 18 - r,
-                child: Container(
-                  width: r * 2,
-                  height: r * 2,
-                  decoration: const BoxDecoration(
-                    color: Colors.red,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-    });
-  }
-}
-
-class PlayerPage extends StatefulWidget {
-  final HiddenVideo video;
-  const PlayerPage({super.key, required this.video});
-
-  @override
-  State<PlayerPage> createState() => _PlayerPageState();
-}
-
-class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
-  late HiddenVideo current;
-  VideoPlayerController? c; // main player
-  VideoPlayerController? p; // silent player used only for the preview frame
-  int loadId = 0;
-  bool ready = false;
-  bool previewReady = false;
-  bool showControls = true;
-  bool landscape = false;
-  bool dragging = false;
-  bool ended = false;
-  bool previewBusy = false;
-  double scrubFraction = 0;
-  double lastPreviewF = -1;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    current = widget.video;
-    load(current);
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    c?.dispose();
-    p?.dispose();
-    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused) {
-      c?.pause();
-    }
-  }
-
-  Future<void> load(HiddenVideo v) async {
-    final id = ++loadId;
-    final oldC = c;
-    final oldP = p;
-    setState(() {
-      current = v;
-      ready = false;
-      previewReady = false;
-      dragging = false;
-      ended = false;
-      lastPreviewF = -1;
-      c = null;
-      p = null;
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      oldC?.dispose();
-      oldP?.dispose();
-    });
-
-    final path = Store.path(v.file);
-    final nc = VideoPlayerController.file(File(path));
-    try {
-      await nc.initialize();
-    } catch (_) {
-      nc.dispose();
-      return;
-    }
-    if (!mounted || id != loadId) {
-      nc.dispose()
+                      : '${selectedIds.length} वीडियो हाइड
