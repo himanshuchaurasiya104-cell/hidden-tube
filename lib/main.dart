@@ -19,6 +19,8 @@ class HiddenTubeApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Hidden Tube',
+      builder: (context, child) =>
+          LockGate(child: child ?? const SizedBox.shrink()),
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark(useMaterial3: true).copyWith(
         scaffoldBackgroundColor: const Color(0xFF0F0F0F),
@@ -612,7 +614,7 @@ class PlayerPage extends StatefulWidget {
   State<PlayerPage> createState() => _PlayerPageState();
 }
 
-class _PlayerPageState extends State<PlayerPage> {
+class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   late HiddenVideo current;
   VideoPlayerController? c; // main player
   VideoPlayerController? p; // silent player used only for the preview frame
@@ -630,17 +632,26 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     current = widget.video;
     load(current);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     c?.dispose();
     p?.dispose();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      c?.pause();
+    }
   }
 
   Future<void> load(HiddenVideo v) async {
@@ -671,24 +682,4 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     if (!mounted || id != loadId) {
-      nc.dispose();
-      return;
-    }
-    nc.addListener(onTick);
-    setState(() {
-      c = nc;
-      ready = true;
-    });
-    nc.play();
-
-    final np = VideoPlayerController.file(File(path));
-    try {
-      await np.initialize();
-      await np.setVolume(0);
-    } catch (_) {
-      np.dispose();
-      return;
-    }
-    if (!mounted || id != loadId) {
-      np.dispose();
-     
+      nc.dispose()
